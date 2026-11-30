@@ -53,13 +53,35 @@ expect "empty window -> 422 no_samples_in_window" \
 echo "== F. switchover hot-update =="
 curl -s -X PUT "$API/config/switchover" -H 'Content-Type: application/json' \
   -d "{\"switchover\": $((T+1800))}" >/dev/null
-expect "same range as A now old-only, total 260" \
-  '.total==260 and .shards_queried==["old"] and .switchover=='$((T+1800)) \
+# with the switchover at T+1800 the old shard owns everything below it,
+# including the stray gw-2 sample at T -> unfiltered is honestly ambiguous
+expect "unfiltered now honestly ambiguous (stray is old-owned)" \
+  '.error=="ambiguous_series" and (.conflicting_labels.instance|index("gw-2")!=null)' \
   "$API/query?start=$((T-600))&end=$((T+600))"
+expect "same range as A, narrowed to gw-1, now old-only, total 260" \
+  '.total==260 and .shards_queried==["old"] and .switchover=='$((T+1800)) \
+  "$API/query?start=$((T-600))&end=$((T+600))&labels=instance%3D%22gw-1%22"
 curl -s -X PUT "$API/config/switchover" -H 'Content-Type: application/json' \
   -d "{\"switchover\": $T}" >/dev/null
 expect "restored -> total 470 again" \
   '.total==470' "$API/query?start=$((T-600))&end=$((T+600))"
+
+echo "== G. series determination =="
+# the old shard returns a stray gw-2 series whose only sample sits exactly
+# at the switchover instant; it belongs to the new shard and must not
+# trigger a false ambiguous_series (A above is the regression check)
+expect "stray series at switchover ignored, old series identified" \
+  '.series.old.instance=="gw-1" and .series.new.instance=="gw-1"' \
+  "$API/query?start=$((T-600))&end=$((T+600))"
+expect "two valid series on new shard -> ambiguous_series + conflicts" \
+  '.error=="ambiguous_series" and (.conflicting_labels.instance|sort)==["gw-1","gw-new"]' \
+  "$API/query?start=$((T+60))&end=$((T+4200))"
+expect "old/new series mismatch -> ambiguous_series listing instance" \
+  '.error=="ambiguous_series" and (.conflicting_labels.instance|sort)==["gw-new","gw-old"]' \
+  "$API/query?start=$((T-7200))&end=$((T+4200))&labels=job%3D%22gateway-v2%22"
+expect "narrowed selector resolves cleanly, new side only" \
+  '.total==20 and .shards_queried==["new"] and .series.new.instance=="gw-new"' \
+  "$API/query?start=$((T+3900))&end=$((T+4200))&labels=job%3D%22gateway-v2%22"
 
 echo "== invalid input =="
 expect "bad timestamp -> 400 invalid_request" \

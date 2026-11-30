@@ -35,7 +35,12 @@ def _num(x: float):
 async def query_error_handler(_request, exc: core.QueryError):
     return JSONResponse(
         status_code=exc.http_status,
-        content={"status": "error", "error": exc.error, "detail": exc.detail},
+        content={
+            "status": "error",
+            "error": exc.error,
+            "detail": exc.detail,
+            **exc.extra,
+        },
     )
 
 
@@ -106,20 +111,20 @@ async def query(
                 )
             except prom_client.PromReadError as exc:
                 raise core.ShardUnavailable(shard, str(exc)) from exc
-            if len(series) > 1:
-                label_sets = [s.get("metric", {}) for s in series]
-                raise core.AmbiguousSeries(
-                    f"selector {selector!r} matched {len(series)} series on the "
-                    f"{shard} shard: {label_sets}; refine `labels`"
-                )
-            samples = []
-            if series:
-                for ts, val in series[0].get("values", []):
-                    t = float(ts)
-                    if lo <= t <= hi:
-                        samples.append((t, float(val)))
-            samples.sort(key=lambda s: s[0])
-            return samples
+            # hand the raw reply to core: series selection happens there,
+            # using the acceptance-time switchover and this query's needed
+            # range — a series the shard merely returned (e.g. a stray
+            # scrape at the switchover instant) must not count
+            return [
+                {
+                    "metric": s.get("metric", {}),
+                    "values": [
+                        (float(ts), float(val))
+                        for ts, val in s.get("values", [])
+                    ],
+                }
+                for s in series
+            ]
 
         result = await core.execute_query(
             start_ts, end_ts, selector, switchover, lookback, fetcher
@@ -139,6 +144,7 @@ async def query(
         },
         "total": _num(result["total"]),
         "resets": result["resets"],
+        "series": result["series"],
         "samples": [
             {"time": _num(s["time"]), "value": _num(s["value"]), "shard": s["shard"]}
             for s in result["samples"]

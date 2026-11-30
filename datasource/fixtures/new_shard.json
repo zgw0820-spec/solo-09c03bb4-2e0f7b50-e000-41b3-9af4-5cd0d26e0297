@@ -39,6 +39,23 @@
     },
     {
       "metric": {
+        "__name__": "http_requests_total",
+        "job": "gateway-v2",
+        "instance": "gw-new"
+      },
+      "samples": [
+        [
+          1796029500,
+          "5"
+        ],
+        [
+          1796029800,
+          "25"
+        ]
+      ]
+    },
+    {
+      "metric": {
         "__name__": "node_cpu_seconds_total",
         "job": "gateway",
         "instance": "gw-1",

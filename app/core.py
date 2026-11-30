@@ -19,9 +19,11 @@ class QueryError(Exception):
     error = "query_error"
     http_status = 422
 
-    def __init__(self, detail: str):
+    def __init__(self, detail: str, extra: dict | None = None):
         super().__init__(detail)
         self.detail = detail
+        # structured fields merged into the error response body
+        self.extra = extra or {}
 
 
 class InvalidRequest(QueryError):
@@ -48,6 +50,39 @@ class NoSamplesInWindow(QueryError):
 
 class AmbiguousSeries(QueryError):
     error = "ambiguous_series"
+
+    def __init__(self, detail: str, label_sets):
+        super().__init__(
+            detail,
+            extra={
+                # full label sets in conflict + the keys they differ on
+                "conflicting_series": [dict(ls) for ls in label_sets],
+                "conflicting_labels": diff_labels(label_sets),
+            },
+        )
+
+
+def canonical_labels(labels: dict) -> tuple:
+    """A series' full Prometheus label set as a comparable, hashable key."""
+    return tuple(sorted(labels.items()))
+
+
+def diff_labels(label_sets) -> dict:
+    """Label keys whose values differ across the given full label sets.
+
+    Returns {key: [distinct values]}; a key missing on some series is
+    reported with a None entry. This is what "conflicting labels" means in
+    the ambiguous_series error.
+    """
+    keys: set = set()
+    for ls in label_sets:
+        keys.update(ls)
+    diff = {}
+    for k in sorted(keys):
+        values = {ls.get(k) for ls in label_sets}
+        if len(values) > 1:
+            diff[k] = sorted(values, key=lambda v: (v is None, v))
+    return diff
 
 
 def parse_time(value) -> float:
@@ -90,6 +125,46 @@ def shard_for(t: float, switchover: float) -> str:
     return "new" if t >= switchover else "old"
 
 
+def select_series(shard: str, raw_series, lo: float, hi: float,
+                  switchover: float, selector: str):
+    """Reduce one shard's raw reply to the single series this query may use.
+
+    A series only counts when it holds at least one sample that is both
+    inside the needed range [lo, hi] and owned by this shard under the
+    acceptance-time switchover (old: t < switchover, new: t >= switchover).
+    A series the shard merely *returned* — e.g. a stray scrape sitting
+    exactly at the switchover instant, which belongs to the other shard, or
+    samples outside the needed range — is ignored, so it cannot trigger a
+    false ambiguity. Raises AmbiguousSeries when more than one distinct
+    full label set still has owned samples. Returns (labels|None, samples).
+    """
+    by_labels: dict[tuple, dict] = {}
+    for entry in raw_series:
+        labels = dict(entry.get("metric") or {})
+        owned = []
+        for t, v in entry.get("values", []):
+            t = float(t)
+            if lo <= t <= hi and (t >= switchover) == (shard == "new"):
+                owned.append((t, float(v)))
+        if not owned:
+            continue
+        key = canonical_labels(labels)
+        slot = by_labels.setdefault(key, {"labels": labels, "samples": []})
+        slot["samples"].extend(owned)
+    if len(by_labels) > 1:
+        label_sets = [slot["labels"] for slot in by_labels.values()]
+        raise AmbiguousSeries(
+            f"selector {selector!r} matched {len(label_sets)} series with "
+            f"samples owned by the {shard} shard in "
+            f"[{rfc3339(lo)}, {rfc3339(hi)}]; refine `labels` to pick one",
+            label_sets,
+        )
+    if not by_labels:
+        return None, []
+    slot = next(iter(by_labels.values()))
+    return slot["labels"], sorted(set(slot["samples"]))
+
+
 def latest_baseline(samples, start: float, lookback: float):
     """Most recent sample in [start-lookback, start] (inclusive), or None."""
     best = None
@@ -126,26 +201,33 @@ def compute_increase(baseline_value: float, samples):
 async def execute_query(start, end, selector, switchover, lookback, fetcher):
     """Run the two-shard query against an injectable `fetcher`.
 
-    fetcher(shard, lo, hi) -> sorted list[(t, value)] of raw samples in
-    [lo, hi]; it must raise ShardUnavailable when the shard cannot be read.
-
-    Only shards that actually own needed timestamps are contacted, so a
-    query fully served by one side succeeds even when the other is down.
-    Returns a result dict; raises QueryError subclasses on failure.
+    fetcher(shard, lo, hi) -> list of {"metric": {label: value, ...},
+    "values": [(t, value), ...]} — the shard's raw reply. It must raise
+    ShardUnavailable when the shard cannot be read, and it is called at
+    most once per shard. Sample ownership follows the acceptance-time
+    `switchover`; only shards that own needed timestamps are contacted, so
+    a query fully served by the new side succeeds even when the old shard
+    is down (and vice versa). Series identity is judged per shard on the
+    owned, in-range samples only, and the series actually used on both
+    sides must share one full label set. Raises QueryError subclasses on
+    failure.
     """
     shards_queried: list[str] = []
     fetch_ranges: dict[str, dict] = {}
-    new_samples: list[tuple[float, float]] = []
-    old_samples: list[tuple[float, float]] = []
+    found: dict[str, tuple] = {}  # shard -> (labels|None, owned samples)
+
+    async def load(shard: str, lo: float, hi: float) -> None:
+        raw = await fetcher(shard, lo, hi)
+        shards_queried.append(shard)
+        fetch_ranges[shard] = {"start": lo, "end": hi}
+        found[shard] = select_series(shard, raw, lo, hi, switchover, selector)
 
     # --- new shard owns [switchover, +inf); consult it first so that a
     # baseline found there makes the old shard unnecessary ---
     if end >= switchover:
-        lo = max(start - lookback, switchover)
-        new_samples = await fetcher("new", lo, end)
-        shards_queried.append("new")
-        fetch_ranges["new"] = {"start": lo, "end": end}
+        await load("new", max(start - lookback, switchover), end)
 
+    new_labels, new_samples = found.get("new", (None, []))
     baseline = latest_baseline(new_samples, start, lookback)
     baseline_shard = "new" if baseline is not None else None
 
@@ -154,16 +236,12 @@ async def execute_query(start, end, selector, switchover, lookback, fetcher):
     need_old_window = start < switchover
     need_old_baseline = baseline is None and (start - lookback) < switchover
     if need_old_window or need_old_baseline:
-        lo = start - lookback
-        hi = min(end, switchover)
-        raw = await fetcher("old", lo, hi)
-        shards_queried.append("old")
-        fetch_ranges["old"] = {"start": lo, "end": hi}
-        # a sample exactly at the switchover instant belongs to the new shard
-        old_samples = [(t, v) for t, v in raw if t < switchover]
-        if baseline is None:
-            baseline = latest_baseline(old_samples, start, lookback)
-            baseline_shard = "old" if baseline is not None else None
+        await load("old", start - lookback, min(end, switchover))
+
+    old_labels, old_samples = found.get("old", (None, []))
+    if baseline is None:
+        baseline = latest_baseline(old_samples, start, lookback)
+        baseline_shard = "old" if baseline is not None else None
 
     if baseline is None:
         raise MissingBaseline(
@@ -180,6 +258,23 @@ async def execute_query(start, end, selector, switchover, lookback, fetcher):
             f"shard(s): {shards_queried}"
         )
 
+    # Every shard contributing to this result must be the same series:
+    # accumulating a baseline from one full label set and increments from
+    # another would mix unrelated counters (e.g. different instances).
+    labels_used: dict[str, dict] = {}
+    for shard in {baseline_shard} | {s[2] for s in window}:
+        labels_used[shard] = new_labels if shard == "new" else old_labels
+    if len({canonical_labels(ls) for ls in labels_used.values()}) > 1:
+        label_sets = [labels_used[k] for k in sorted(labels_used)]
+        raise AmbiguousSeries(
+            f"selector {selector!r} resolves to different series on the "
+            f"shards used by this query "
+            f"({', '.join(f'{k} shard' for k in sorted(labels_used))}); "
+            f"refusing to accumulate across different label sets — "
+            f"refine `labels`",
+            label_sets,
+        )
+
     total, resets, deltas = compute_increase(
         baseline[1], [(t, v) for t, v, _ in window]
     )
@@ -194,6 +289,11 @@ async def execute_query(start, end, selector, switchover, lookback, fetcher):
         "baseline": {"time": baseline[0], "value": baseline[1], "shard": baseline_shard},
         "total": total,
         "resets": resets,
+        "series": {
+            shard: labels
+            for shard, (labels, samples) in found.items()
+            if labels is not None
+        },
         "samples": [
             {"time": t, "value": v, "shard": shard} for t, v, shard in window
         ],

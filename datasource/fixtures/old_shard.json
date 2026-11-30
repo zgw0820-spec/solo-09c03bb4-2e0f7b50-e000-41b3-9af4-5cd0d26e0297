@@ -47,6 +47,40 @@
     },
     {
       "metric": {
+        "__name__": "http_requests_total",
+        "job": "gateway",
+        "instance": "gw-2"
+      },
+      "samples": [
+        [
+          1796025600,
+          "1"
+        ]
+      ]
+    },
+    {
+      "metric": {
+        "__name__": "http_requests_total",
+        "job": "gateway-v2",
+        "instance": "gw-old"
+      },
+      "samples": [
+        [
+          1796018400,
+          "100"
+        ],
+        [
+          1796018520,
+          "130"
+        ],
+        [
+          1796018700,
+          "160"
+        ]
+      ]
+    },
+    {
+      "metric": {
         "__name__": "node_cpu_seconds_total",
         "job": "gateway",
         "instance": "gw-1",

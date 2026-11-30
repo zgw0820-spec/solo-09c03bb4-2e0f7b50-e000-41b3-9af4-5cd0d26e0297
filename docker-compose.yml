@@ -1,0 +1,36 @@
+services:
+  prom-old:
+    build: ./datasource
+    environment:
+      PORT: "9101"
+      FIXTURE: /fixtures/old_shard.json
+      # STUB_LATENCY_MS: "0"   # set e.g. 2000 to simulate a slow shard
+    volumes:
+      - ./datasource/fixtures:/fixtures:ro
+    ports:
+      - "9101:9101"
+
+  prom-new:
+    build: ./datasource
+    environment:
+      PORT: "9102"
+      FIXTURE: /fixtures/new_shard.json
+    volumes:
+      - ./datasource/fixtures:/fixtures:ro
+    ports:
+      - "9102:9102"
+
+  api:
+    build: ./app
+    environment:
+      PROM_OLD_URL: http://prom-old:9101
+      PROM_NEW_URL: http://prom-new:9102
+      # 2026-11-30T08:00:00Z — matches the fixtures
+      SWITCHOVER: "1796025600"
+      BASELINE_LOOKBACK_SECONDS: "300"
+      HTTP_TIMEOUT_SECONDS: "5"
+    ports:
+      - "8080:8000"
+    depends_on:
+      - prom-old
+      - prom-new
